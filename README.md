@@ -28,7 +28,7 @@
 * [x] **Этап 2: Ядро СУБД** - Разработка методов сохранения и получения данных на одной ноде.
 * [x] **Этап 3: Сетевой слой и Клиент** — Разработка сервера БД на основе TCP socket + length-prefixed text и легковесного Java-клиента (.jar) для импорта в AnyLogic.
 * [x] **Этап 4: Шардирование графа** — Горизонтальное масштабирование при нехватке памяти. Распределение узлов по хэшу ID между независимыми нодами СУБД.
-* [ ] **Этап 5: Репликация Master-Slave** — Реализация отказоустойчивости. Запись идет на Master ноду, чтение тяжелых маршрутов агентами AnyLogic балансируется по Slave-нодам.
+* [x] **Этап 5: Репликация Master-Slave** — Реализация отказоустойчивости. Запись идет на Master ноду, чтение тяжелых маршрутов агентами AnyLogic балансируется по Slave-нодам.
 
 
 
@@ -46,6 +46,8 @@
 ![диаграмма классов](schema-Class%20Diagram.drawio.png)
 
 ---
+
+## 4. Файловая структура проекта
 
 ## 4. Файловая структура проекта
 
@@ -76,7 +78,16 @@ distributed-logistics-graph-dbms/
     │           │   │   └── Frames.java                     # Утилита сериализации/десериализации кадров
     │           │   ├── CommandExecutorFactory.java         # Фабрика исполнителей команд на соединение
     │           │   ├── ClientHandler.java                  # Обработчик одного сетевого соединения
-    │           │   └── DBServer.java                       # Точка входа и запуска сервера БД, управление жизненным циклом         
+    │           │   └── DBServer.java                       # Точка входа и запуска сервера БД (standalone / shard / master / slave)         
+    │           ├── replication/
+    │           │   ├── NodeRole.java                       # Роли ноды в группе репликации (MASTER, SLAVE)
+    │           │   ├── ReplicationEntry.java               # Запись WAL-журнала (seq + команда) и сериализация
+    │           │   ├── ReplicationLog.java                 # Потокобезопасный журнал мутаций шарда (WAL)
+    │           │   ├── ReplicatedShardCommandTranslator.java # Исполнитель команд реплицируемого шарда (_REPL_POLL, _PROMOTE)
+    │           │   ├── ReplicaSyncWorker.java              # Фоновый поток синхронизации Slave -> Master
+    │           │   ├── ShardReplicaGroup.java              # Управление группой Master + Slaves одного шарда и failover
+    │           │   ├── ReplicatedShardedGraphStorage.java  # Реализация GraphStorage поверх реплицируемых шардов (чтение со Slaves)
+    │           │   └── ReplicatedRouterCommandTranslator.java # Маршрутизатор команд на Router для реплицированного кластера
     │           ├── router/  
     │           │   ├── ShardedGraphStorage.java            # Реализация GraphStorage поверх шардов (маршрутизация getNode/getEdgesFrom)
     │           │   ├── RouterCommandTranslator.java        # Транслятор команд на Router (маршрутизация и fan-out)
@@ -87,7 +98,7 @@ distributed-logistics-graph-dbms/
     │           ├── sharding/
     │           │   ├── ShardCommandTranslator.java         # Транслятор команд на шард-ноде (внутренние _-команды)
     │           │   ├── ShardEndpoint.java                  # Описание шарда (shardId, host, port)
-    │           │   └── ShardRouter.java                    # Раскладка узлов по шардам (hashing) и топология
+    │           │   └── ShardRouter.java                    # Раскладка узлов по шардам (consistent hashing) и топология
     │           └── storage/  
     │               ├── GraphStorage.java                   # Базовый интерфейс хранилища
     │               └── InMemoryGraphStorage.java           # Локальная реализация  
@@ -101,6 +112,9 @@ distributed-logistics-graph-dbms/
                 │   └── GraphDBClientTest.java              # Тесты TCP-клиента (включая протокол и push)
                 ├── network/
                 │   └── DBServerTest.java                   # Тесты сетевого слоя и жизненного цикла сервера
+                ├── replication/
+                │   ├── ReplicationSyncIntegrationTest.java     # Интеграционные тесты репликации Master -> Slave и чтения со Slave
+                │   └── ReplicationFailoverIntegrationTest.java # Интеграционные тесты падения Master, failover и push MASTER_CHANGED
                 ├── router/
                 │   ├── PushProtocolIntegrationTest.java    # Интеграционные тесты push-уведомлений (SHARD_MAP)
                 │   ├── ShardedClusterIntegrationTest.java  # Интеграционные тесты маршрутизации команд через Router
@@ -113,6 +127,7 @@ distributed-logistics-graph-dbms/
                     ├── ShardedClusterLifecycleIntegrationTest.java # Тесты SAVE_DB/READ_DB на шардированном кластере
                     └── ShardRouterTest.java                # Unit-тесты раскладки узлов по шардам     
 ```
+
                     
 ---
 ## 4. Алфавит и структура команд для работы с СУБД
@@ -169,7 +184,29 @@ distributed-logistics-graph-dbms/
 > знает о шардах**, используется разработанный ранее `SimpleDijkstraPathFinder`,
 > который не изменился при шардировании.
 
-### 6.1. Топология
+### 6.1 Алгоритм выбора шарда (Consistent Hashing)
+
+Маршрутизация данных между шардами выполняется на стороне **Router** в классе `ShardRouter` с использованием **согласованного хеширования (Consistent Hashing)** поверх 64-битной хеш-функции **FNV-1a** (с финализатором MurmurHash3).
+
+#### a. Построение хеш-кольца
+* При инициализации `ShardRouter` каждый физический шард отображается на кольцо в виде **100 виртуальных узлов (vnodes)** (`DEFAULT_VIRTUAL_NODES_PER_SHARD = 100`).
+* Позиция каждого виртуального узла в 64-битном пространстве `[-2^63, 2^63 - 1]` вычисляется как `fnv1a64("vnode:<shardId>:<v>")` и сохраняется в отсортированном дереве `TreeMap<Long, ShardEndpoint>`.
+
+#### b. Определение целевого шарда для вершины и ребра
+* **Для вершины (`nodeId`):**
+  1. Вычисляется хеш идентификатора: `h = fnv1a64(nodeId)`.
+  2. На кольце выбирается первый виртуальный узел по часовой стрелке (`ring.ceilingEntry(h)`). Если `h` превышает максимальный ключ на кольце, поиск замыкается на первый узел (`ring.firstEntry()`).
+  3. Возвращается `shardId` физического шарда, которому принадлежит найденный виртуальный узел.
+* **Для направленного ребра (`A -> B`):**
+  * Отдельное хеширование для рёбер не применяется: ребро всегда размещается **на домашнем шарде исходной вершины `A`** (`shardForNode(sourceId)`).
+  * Такой подход (локальный список смежности) гарантирует, что при работе алгоритма Дейкстры (`SimpleDijkstraPathFinder`) получение всех исходящих маршрутов из вершины выполняется за **один сетевой запрос** без опроса всего кластера.
+
+#### c. Обоснование выбора алгоритма
+* **Равномерность балансировки:** использование 100 виртуальных узлов на шард исключает перекосы нагрузки и распределяет вершины между шардами с точностью до долей процента.
+* **Лавинный эффект и детерминизм:** 64-битный FNV-1a с финализатором MurmurHash3, в отличие от стандартного `String.hashCode()`, детерминирован между запусками JVM и равномерно разносит похожие строковые ключи (`node1`, `node2`, `node3`) по разным участкам кольца.
+* **Минимальное перемещение данных (Minimal Movement):** при добавлении или удалении физического шарда перераспределяется только ~`1/(N + 1)` ключей, а не весь граф целиком.
+
+### 6.2. Топология
 ![schema-Топология шардирования.drawio.png](schema-%D0%A2%D0%BE%D0%BF%D0%BE%D0%BB%D0%BE%D0%B3%D0%B8%D1%8F%20%D1%88%D0%B0%D1%80%D0%B4%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%D0%BD%D0%B8%D1%8F.drawio.png)
 
 * **Клиент** подключается только к Router. `new GraphDBClient(routerHost, routerPort)`
@@ -180,7 +217,7 @@ distributed-logistics-graph-dbms/
   ничего не знает про шардирование: он просто использует тот `CommandExecutor`,
   который ему передали при запуске.
 
-### 6.2. Модель данных
+### 6.3. Модель данных
 
 Правила раскладки (реализованы в `ShardRouter`):
 
@@ -213,7 +250,7 @@ distributed-logistics-graph-dbms/
 * Топология фиксирована на старте Router. Broadcast нового `SHARD_MAP` уже
   подключённым клиентам (`DBServer.broadcastPush`) — инфраструктура готова для этапа 5.
 
-### 6.3. Протокол (двунаправленный сокет)
+### 6.4. Протокол (двунаправленный сокет)
 
 Изначально протокол был «один UTF-туда — один UTF-обратно». Сокет
 двунаправленный, и на Этапе 4 (репликация) серверу понадобится отправлять
@@ -254,7 +291,7 @@ distributed-logistics-graph-dbms/
 При `PATH_EDGE` через границы шардов это критично: без `NODELAY` один
 запрос с 10 round-trip'ами упирается в 10-секундный `readTimeout` клиента.
 
-### 6.4. Внутренние команды шарда
+### 6.5. Внутренние команды шарда
 
 `ShardCommandTranslator` расширяет `CommandTranslator`, добавляя команды
 с префиксом `_`. Они не предназначены для пользователя и вызываются только
@@ -271,7 +308,7 @@ Router'ом:
 Все прочие команды делегируются обычному `CommandTranslator` — шард остаётся
 самодостаточной нодой.
 
-### 6.5. Маршрутизация клиентских команд (Router)
+### 6.6. Маршрутизация клиентских команд (Router)
 
 `RouterCommandTranslator` реализует `CommandExecutor` и живёт на Router,
 по экземпляру на клиентское соединение (изолирует `currentDbName`). Общие
@@ -300,7 +337,7 @@ Router'ом:
 дамп БД раскладывается по файлам, по файлу на шард. `CREATE_DB` очищает все
 шарды и фиксирует имя в сессии.
 
-### 6.6. `PATH_EDGE` через границы шардов
+### 6.7. `PATH_EDGE` через границы шардов
 
 `SimpleDijkstraPathFinder` принимает `GraphStorage` и обращается только к
 `getNode(id)` и `getEdgesFrom(node)`. На Router вместо `InMemoryGraphStorage`
@@ -326,7 +363,7 @@ Router'ом:
 `CachingGraphStorage implements GraphStorage` как декоратор на время одного
 запроса. `PathFinder` снова не трогается.
 
-### 6.7. Push-канал: `SHARD_MAP` и задел на Этап 4
+### 6.8. Push-канал: `SHARD_MAP` и задел на Этап 4
 
 На коннект Router пушит клиенту топологию:
 
@@ -345,7 +382,7 @@ Push'и, пришедшие до установки листенера, буфе
 Никаких новых механизмов не потребуется — только вызов `DBServer.broadcastPush`
 из места, где произошло событие.
 
-### 6.8. Ограничения и trade-offs
+### 6.9. Ограничения и trade-offs
 
 | Ограничение | Причина | Путь улучшения |
 |---|---|---|
@@ -357,7 +394,7 @@ Push'и, пришедшие до установки листенера, буфе
 | `ShardedGraphStorage.getAllNodes()` не реализован | Dijkstra не требует | Добавить `_LIST_NODES` в `ShardCommandTranslator` |
 | `DELETE_NODE` — O(N_shards) | Нет глобального индекса «кто ссылается на X» | Reverse-index, кэш входящих рёбер на шарде |
 
-### 6.9. Тестирование
+### 6.10. Тестирование
 
 **Unit-тесты.**
 * `ShardRouterTest` — детерминированность `h(id)`, распределение по шардам,
@@ -407,7 +444,7 @@ Push'и, пришедшие до установки листенера, буфе
   * при добавлении 4-го шарда переезжает ~25% ключей (15-35%);
   * при удалении 3-го шарда переезжает ~33% ключей (20-45%).
   
-### 6.10. Запуск кластера
+### 6.11. Запуск кластера
 
 ```bash
 # Шард 0
@@ -425,21 +462,124 @@ java -cp target/classes ru.itmo.graphdb.router.RouterServer --port 5555 \
 сценарий остаётся рабочим. Router CLI принимает повторяемый флаг `--shard`
 формата `<shardId>=<host>:<port>`.
 
-### 6.11. Дорожная карта: Этап 4 (репликация)
+## 7. Репликация Master-Slave и отказоустойчивость (Этап 5)
 
-Репликация накладывается на шардирование без переделок как «per-shard
-ReplicaSet»:
+> Раздел описывает Этап 5 (в `README.md` — финальный этап отказоустойчивости). Репликация накладывается поверх шардирования как модель **per-shard ReplicaSet**: каждый шард состоит из одного узла `MASTER` и N узлов `SLAVE`. Клиентский API (`GraphDBClient`) и алгоритм поиска пути (`SimpleDijkstraPathFinder`) остаются без изменений.
 
-* Каждый шард — независимая группа master + slaves со своим
-  `ReplicationLog` (WAL, `seq` + команда) и своим `ReplicaManager`.
-* `RouterCommandTranslator` остаётся единственной точкой маршрутизации:
-  пишет в master шарда, читает — со slave (или с master для read-your-writes).
-* Push-канал (`broadcastPush` / `SHARD_MAP`) уже готов: события
-  `MASTER_CHANGED`, `SHARD_UNAVAILABLE` летят к клиентам через тот же
-  `ClientHandler.sendPush`.
-* `ShardedGraphStorage` не меняется: ему всё равно, master или slave
-  ответил на `_GET_NODE`/`_GET_EDGES_FROM`.
+### 7.1. Архитектура и модель репликации
 
-Выбор WAL (а не push-команд или декоратора над `GraphStorage`) обоснован
-тем, что он естественно ложится на per-shard модель: один журнал на шард,
-свой `lastSeq` у каждого Slave, переподключение и догон — через `REPL_SYNC`.
+* **Роли нод (`NodeRole`)**:
+  * **`MASTER`** — принимает все мутирующие команды (`ADD_NODE`, `SET_PARAMETER`, `DELETE_NODE`, `ADD_EDGE`, `DELETE_EDGE`, `_ADD_EDGE_RAW`, `_DELETE_EDGES_TO`, `_CLEAR` и др.). После успешного выполнения (`OK:...`) команда записывается в локальный WAL-журнал (`ReplicationLog`) с монотонно возрастающим порядковым номером `seq`.
+  * **`SLAVE`** — работает в режиме *read-only* (отклоняет мутации с ответом `ERROR: read-only slave`). Фоновый поток `ReplicaSyncWorker` периодически (по умолчанию раз в `50 мс`) опрашивает `MASTER` и накатывает новые записи журнала локально.
+* **Балансировка нагрузки на Router (`ShardReplicaGroup`)**:
+  * Все операции **записи** маршрутизируются на `MASTER` целевого шарда.
+  * Операции **чтения** (`PATH_EDGE`, `PRINT_EDGES`, `_GET_NODE`, `_GET_EDGES_FROM`) балансируются по живым `SLAVE`-нодам шарда по алгоритму **Round-Robin**. Если `SLAVE`-ноды отсутствуют или временно недоступны, Router выполняет fallback на `MASTER`.
+* **Автоматический Failover и Push-уведомления**:
+  * При сетевом отказе `MASTER` (таймаут или `connection refused`) `ShardReplicaGroup` выбирает первый доступный `SLAVE`, отправляет ему команду `_PROMOTE`, назначает его новым `MASTER` и повторяет упавшую команду без потери данных.
+  * Всем подключённым клиентам по существующему push-каналу (`DBServer.broadcastPush`) рассылается событие:
+    ```text
+    PUSH MASTER_CHANGED shard=<id> new_master=<host>:<port>
+    ```
+  * Если в группе не осталось ни одной живой реплики, клиентам отправляется `PUSH SHARD_UNAVAILABLE shard=<id>`.
+
+### 7.2. Новые классы пакета `ru.itmo.graphdb.replication`
+
+| Класс | Назначение |
+|---|---|
+| `NodeRole` | Перечисление ролей ноды в группе репликации (`MASTER`, `SLAVE`). |
+| `ReplicationEntry` | Иммутабельная запись WAL-журнала (`seq`, `command`) и её сериализация в строковый формат `<seq>\t<command>`. |
+| `ReplicationLog` | Потокобезопасный журнал мутаций шарда в памяти; поддерживает добавление записей и выборку дельты `getAfter(afterSeq)`. |
+| `ReplicatedShardCommandTranslator` | Исполнитель команд реплицируемого шарда. Ведёт WAL на `MASTER`, блокирует запись на `SLAVE`, обрабатывает внутренние команды репликации (`_REPL_POLL`, `_REPL_STATUS`, `_PROMOTE`). |
+| `ReplicaSyncWorker` | Фоновый демон-поток на `SLAVE`, периодически вызывающий `_REPL_POLL <appliedSeq>` у `MASTER` и применяющий записи с гарантией идемпотентности. |
+| `ShardReplicaGroup` | Управляет парой `Master + Slaves` одного шарда на стороне Router: маршрутизация записи, Round-Robin чтение, автоматический `_PROMOTE` при отказе `MASTER`. |
+| `ReplicatedShardedGraphStorage` | Реализация `GraphStorage` поверх `ShardReplicaGroup`, направляющая запросы `SimpleDijkstraPathFinder` на `SLAVE`-ноды. |
+| `ReplicatedRouterCommandTranslator` | Маршрутизатор клиентских команд на Router для реплицированного шардированного кластера. |
+
+### 7.3. Внутренний протокол репликации
+
+| Команда | Направление | Назначение |
+|---|---|---|
+| `_REPL_POLL <afterSeq>` | `Slave -> Master` | Запрос всех записей WAL с номером `seq > afterSeq`. Возвращает строки `<seq>\t<command>` или `UP_TO_DATE`. |
+| `_REPL_STATUS` | `Router/Admin -> Node` | Возвращает текущую роль и позицию журнала ноды: `ROLE=<MASTER\|SLAVE> seq=<N>`. |
+| `_PROMOTE` | `Router -> Slave` | Останавливает `ReplicaSyncWorker` на реплике, синхронизирует счётчик WAL и переводит ноду в роль `MASTER`. |
+
+---
+
+### 7.4. Тестирование репликации и отказоустойчивости
+
+Тесты расположены в пакете `src/test/java/ru/itmo/graphdb/replication/` и поднимают изолированные экземпляры `DBServer` на случайных свободных портах ОС (`port = 0`):
+
+* **`ReplicationSyncIntegrationTest`** (`masterWritesReplicateToSlaveAndReadsComeFromSlave`):
+  * Проверяет запрет прямой записи на `SLAVE` (`ERROR: read-only slave`).
+  * Записывает вершины и рёбра в `MASTER`, дожидается синхронизации `SLAVE` через `ReplicaSyncWorker` (`appliedSeq == 5`).
+  * Останавливает `MASTER` и убеждается, что `PATH_EDGE` через `ShardReplicaGroup.executeRead(...)` успешно обслуживается с `SLAVE`-ноды.
+* **`ReplicationFailoverIntegrationTest`** (`masterCrashTriggersFailoverWithoutDataLossAndNotifiesClients`):
+  * Моделирует внезапное падение `MASTER` (`masterServer.stop()`) после записи начального фрагмента графа (`A -> B -> C`).
+  * Отправляет новые команды записи (`ADD_NODE D`, `_ADD_EDGE_RAW C D distance 5.0`) и проверяет, что Router автоматически промоутит `SLAVE` в `MASTER`, рассылает клиенту push `MASTER_CHANGED shard=0 new_master=...` и сохраняет все ранее записанные данные (сквозной путь `A -> B -> C -> D` с `Total: 30.0`).
+
+#### Запуск тестов из консоли (Maven)
+```bash
+# Запуск только тестов репликации и failover (Этап 5)
+mvn test -Dtest=ReplicationSyncIntegrationTest,ReplicationFailoverIntegrationTest
+
+# Запуск всех тестов проекта (Этапы 1–5)
+mvn test
+```
+
+#### Запуск тестов из IntelliJ IDEA
+1. Откройте дерево проекта (**Project** `Alt+1`) и перейдите в каталог `src/test/java/ru/itmo/graphdb/replication`.
+2. Нажмите правой кнопкой мыши на пакет `replication` (или конкретный класс `ReplicationFailoverIntegrationTest`) и выберите **Run 'Tests in replication'**.
+
+---
+
+### 7.5. Пошаговый запуск кластера с репликацией вручную из IntelliJ IDEA
+
+Ниже приведён сценарий запуска кластера из **2 шардов** (в каждом шарде `1 Master + 1 Slave`), **Router** и интерактивной консоли **ConsoleRepl** для ручной проверки синхронизации и падения узла.
+
+#### Шаг 1. Настройка Run Configurations в IntelliJ IDEA
+Откройте меню **Run -> Edit Configurations...**, нажмите **+** -> **Application** и создайте 6 конфигураций (во всех укажите модуль проекта и JRE 17+):
+
+1. **Shard-0-Master**:
+  * **Main class:** `ru.itmo.graphdb.network.DBServer`
+  * **Program arguments:** `--port 7000 --shard-id 0 --role master`
+2. **Shard-0-Slave**:
+  * **Main class:** `ru.itmo.graphdb.network.DBServer`
+  * **Program arguments:** `--port 7001 --shard-id 0 --role slave --master localhost:7000`
+3. **Shard-1-Master**:
+  * **Main class:** `ru.itmo.graphdb.network.DBServer`
+  * **Program arguments:** `--port 7010 --shard-id 1 --role master`
+4. **Shard-1-Slave**:
+  * **Main class:** `ru.itmo.graphdb.network.DBServer`
+  * **Program arguments:** `--port 7011 --shard-id 1 --role slave --master localhost:7010`
+5. **Router**:
+  * **Main class:** `ru.itmo.graphdb.router.RouterServer`
+  * **Program arguments:** `--port 5555 --shard 0=localhost:7000,localhost:7001 --shard 1=localhost:7010,localhost:7011`
+6. **Client-REPL** (если `ConsoleRepl` принимает `host port` или подключается к `localhost:5555`):
+  * **Main class:** `ru.itmo.graphdb.client.ConsoleRepl`
+  * **Program arguments:** `localhost 5555`
+
+#### Шаг 2. Порядок запуска
+1. Запустите по очереди **Shard-0-Master** и **Shard-1-Master** (в консоли появятся сообщения `[shard-0:MASTER] starting` и `[shard-1:MASTER] starting`).
+2. Запустите **Shard-0-Slave** и **Shard-1-Slave**.
+3. Запустите **Router** (в консоли появится `[router] SHARD_MAP 0=localhost:7000;1=localhost:7010` и `[router] listening on port 5555`).
+4. Запустите **Client-REPL**.
+
+#### Шаг 3. Проверка репликации и сценария падения ноды
+1. В консоли **Client-REPL** создайте граф:
+   ```text
+   ADD_NODE Moscow
+   ADD_NODE Tver
+   ADD_NODE SPb
+   ADD_EDGE Moscow Tver distance 180
+   ADD_EDGE Tver SPb distance 530
+   PATH_EDGE Moscow SPb distance
+   ```
+   Убедитесь, что маршрут найден (`Total: 710.0`). При этом чтение выполнилось со Slave-нод.
+2. **Имитация аварии:** во вкладке **Run** выберите **Shard-0-Master** (или **Shard-1-Master**) и нажмите красную кнопку **Stop** (`Ctrl+F2`).
+3. В консоли **Client-REPL** добавьте новый узел и ребро, а затем снова запросите путь:
+   ```text
+   ADD_NODE Vyborg
+   ADD_EDGE SPb Vyborg distance 140
+   PATH_EDGE Moscow Vyborg distance
+   ```
+   Router автоматически выполнит `_PROMOTE` для выжившего Slave-узла упавшего шарда, продолжит работу без потери ранее добавленных вершин (`Moscow`, `Tver`, `SPb`) и построит маршрут длиной `850.0`.

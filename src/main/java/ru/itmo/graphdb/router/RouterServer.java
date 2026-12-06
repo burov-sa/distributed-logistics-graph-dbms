@@ -3,17 +3,16 @@ package ru.itmo.graphdb.router;
 import ru.itmo.graphdb.client.GraphDBClient;
 import ru.itmo.graphdb.model.MetricRegistry;
 import ru.itmo.graphdb.network.DBServer;
+import ru.itmo.graphdb.replication.ReplicatedRouterCommandTranslator;
+import ru.itmo.graphdb.replication.ReplicatedShardedGraphStorage;
+import ru.itmo.graphdb.replication.ShardReplicaGroup;
 import ru.itmo.graphdb.routing.PathFinder;
 import ru.itmo.graphdb.routing.SimpleDijkstraPathFinder;
 import ru.itmo.graphdb.sharding.ShardEndpoint;
 import ru.itmo.graphdb.sharding.ShardRouter;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -45,96 +44,100 @@ import java.util.concurrent.CountDownLatch;
 public class RouterServer implements AutoCloseable {
 
     private final ShardRouter router;
-    private final Map<Integer, GraphDBClient> shardClients;
+    private final Map<Integer, ShardReplicaGroup> replicaGroups;
     private final DBServer server;
 
-    /**
-     * @param router топология шардов; endpoint'ы должны быть доступны
-     *               (или станут доступны к моменту первого запроса —
-     *               {@link GraphDBClient} подключается лениво)
-     */
-    public RouterServer(ShardRouter router) {
-        this.router = Objects.requireNonNull(router, "router");
-        this.shardClients = new LinkedHashMap<>();
-        for (ShardEndpoint ep : router.allShards()) {
-            shardClients.put(ep.shardId(), new GraphDBClient(ep.host(), ep.port()));
+    public RouterServer(Map<Integer, List<ShardEndpoint>> shardTopologies) {
+        List<ShardEndpoint> primaryEndpoints = new ArrayList<>();
+        for (var entry : shardTopologies.entrySet()) {
+            if (entry.getValue().isEmpty()) {
+                throw new IllegalArgumentException("Empty endpoints for shard " + entry.getKey());
+            }
+            primaryEndpoints.add(entry.getValue().get(0));
         }
 
-        MetricRegistry metrics = new MetricRegistry();
-        ShardedGraphStorage shardedStorage = new ShardedGraphStorage(router, shardClients);
-        PathFinder pathFinder = new SimpleDijkstraPathFinder();
+        this.router = new ShardRouter(primaryEndpoints);
+        this.replicaGroups = new LinkedHashMap<>();
 
-        this.server = new DBServer(
-                () -> new RouterCommandTranslator(
-                        router, shardClients, shardedStorage, metrics, pathFinder)
-        );
+        MetricRegistry metrics = new MetricRegistry();
+        PathFinder pathFinder = new SimpleDijkstraPathFinder();
+        ReplicatedShardedGraphStorage storage = new ReplicatedShardedGraphStorage(router, replicaGroups);
+
+        this.server = new DBServer(() -> new ReplicatedRouterCommandTranslator(
+                router, replicaGroups, storage, metrics, pathFinder
+        ));
+
+        for (var entry : shardTopologies.entrySet()) {
+            int shardId = entry.getKey();
+            List<ShardEndpoint> nodes = entry.getValue();
+            ShardEndpoint master = nodes.get(0);
+            List<ShardEndpoint> slaves = nodes.subList(1, nodes.size());
+
+            replicaGroups.put(shardId, new ShardReplicaGroup(
+                    shardId, master, slaves, server::broadcastPush
+            ));
+        }
+
         this.server.setOnClientConnected(
                 handler -> handler.sendPush(router.topologyAsText())
         );
     }
 
-    /** Запуск на указанном порту; {@code 0} — ОС выберет свободный. */
+    public RouterServer(ShardRouter router) {
+        this(toSingleNodeTopologies(router));
+    }
+
+    private static Map<Integer, List<ShardEndpoint>> toSingleNodeTopologies(ShardRouter router) {
+        Map<Integer, List<ShardEndpoint>> map = new LinkedHashMap<>();
+        for (ShardEndpoint ep : router.allShards()) {
+            map.put(ep.shardId(), List.of(ep));
+        }
+        return map;
+    }
     public void start(int port) throws IOException {
         server.start(port);
         System.out.println("[router] " + router.topologyAsText());
     }
 
-    public void stop() {
-        server.stop();
-    }
+    public void stop() { server.stop(); }
+    public int getPort() { return server.getPort(); }
+    public boolean isRunning() { return server.isRunning(); }
 
-    public int getPort() {
-        return server.getPort();
-    }
-
-    public boolean isRunning() {
-        return server.isRunning();
-    }
-
-    /**
-     * Останавливает сервер и закрывает соединения с шардами.
-     * {@link DBServer#stop()} дожидается завершения обработчиков клиентов,
-     * поэтому шард-клиенты закрываются уже после того, как последние
-     * in-flight команды отработали.
-     */
     @Override
     public void close() {
         server.stop();
-        for (GraphDBClient c : shardClients.values()) {
-            c.close();
+        for (ShardReplicaGroup g : replicaGroups.values()) {
+            g.close();
         }
     }
 
     /**
-     * CLI:
-     * <pre>
-     *   java ... RouterServer --port 5555 \
-     *       --shard 0=localhost:7000 \
-     *       --shard 1=localhost:7001 \
-     *       --shard 2=localhost:7002
-     * </pre>
-     * Флаг {@code --shard} повторяемый; минимум один обязателен.
-     * Формат значения — {@code <shardId>=<host>:<port>} (см. {@link ShardEndpoint#fromText}).
+     * Пример запуска с репликацией:
+     * java ... RouterServer --port 5555 \
+     *     --shard 0=localhost:7000,localhost:7001 \
+     *     --shard 1=localhost:7010,localhost:7011
      */
     public static void main(String[] args) throws IOException {
         int port = 5555;
-        List<ShardEndpoint> shards = new ArrayList<>();
+        Map<Integer, List<ShardEndpoint>> topologies = new LinkedHashMap<>();
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
-                case "--port" -> {
-                    if (i + 1 >= args.length) {
-                        System.err.println("--port requires a value");
-                        return;
-                    }
-                    port = Integer.parseInt(args[++i]);
-                }
+                case "--port" -> port = Integer.parseInt(args[++i]);
                 case "--shard" -> {
-                    if (i + 1 >= args.length) {
-                        System.err.println("--shard requires a value");
+                    String arg = args[++i];
+                    int eq = arg.indexOf('=');
+                    if (eq <= 0) {
+                        System.err.println("Malformed --shard: " + arg);
                         return;
                     }
-                    shards.add(ShardEndpoint.fromText(args[++i]));
+                    int shardId = Integer.parseInt(arg.substring(0, eq));
+                    String[] hosts = arg.substring(eq + 1).split(",");
+                    List<ShardEndpoint> endpoints = new ArrayList<>();
+                    for (String hp : hosts) {
+                        endpoints.add(ShardEndpoint.fromText(shardId + "=" + hp.trim()));
+                    }
+                    topologies.put(shardId, endpoints);
                 }
                 default -> {
                     System.err.println("Unknown option: " + args[i]);
@@ -143,14 +146,12 @@ public class RouterServer implements AutoCloseable {
             }
         }
 
-        if (shards.isEmpty()) {
-            System.err.println(
-                    "At least one --shard <id>=<host>:<port> is required");
+        if (topologies.isEmpty()) {
+            System.err.println("At least one --shard <id>=<masterHost>:<port>[,<slaveHost>:<port>...] is required");
             return;
         }
 
-        ShardRouter router = new ShardRouter(shards);
-        RouterServer server = new RouterServer(router);
+        RouterServer server = new RouterServer(topologies);
         server.start(port);
         System.out.println("[router] listening on port " + server.getPort());
 
