@@ -213,29 +213,23 @@ public class DBServer {
      * в логах). Без флага используется обычный {@link CommandTranslator}
      * через конструктор {@link #DBServer(GraphStorage, MetricRegistry, PathFinder)}.
      */
+// Вставьте этот метод main вместо текущего main в DBServer.java
     public static void main(String[] args) throws IOException {
         int port = 5555;
         int shardId = -1;
+        String roleArg = null;
+        String masterArg = null;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
-                case "--port":
-                    if (i + 1 >= args.length) {
-                        System.err.println("--port requires a value");
-                        return;
-                    }
-                    port = Integer.parseInt(args[++i]);
-                    break;
-                case "--shard-id":
-                    if (i + 1 >= args.length) {
-                        System.err.println("--shard-id requires a value");
-                        return;
-                    }
-                    shardId = Integer.parseInt(args[++i]);
-                    break;
-                default:
+                case "--port" -> port = Integer.parseInt(args[++i]);
+                case "--shard-id" -> shardId = Integer.parseInt(args[++i]);
+                case "--role" -> roleArg = args[++i].toUpperCase(java.util.Locale.ROOT);
+                case "--master" -> masterArg = args[++i];
+                default -> {
                     System.err.println("Unknown option: " + args[i]);
                     return;
+                }
             }
         }
 
@@ -243,17 +237,45 @@ public class DBServer {
         MetricRegistry metrics = new MetricRegistry();
         PathFinder pathFinder = new SimpleDijkstraPathFinder();
 
-        String label = (shardId >= 0) ? "[shard-" + shardId + "]" : "[node]";
-        System.out.println(label + " starting");
+        DBServer server;
+        ru.itmo.graphdb.replication.ReplicaSyncWorker syncWorker = null;
 
-        final int finalShardId = shardId;
-        DBServer server = new DBServer(
-                () -> new ShardCommandTranslator(storage, metrics, pathFinder, finalShardId)
-        );
+        if (roleArg != null) {
+            ru.itmo.graphdb.replication.NodeRole role = ru.itmo.graphdb.replication.NodeRole.valueOf(roleArg);
+            var sharedLog = new ru.itmo.graphdb.replication.ReplicationLog();
+            var sharedSeq = new java.util.concurrent.atomic.AtomicLong(0);
+            var translator = new ru.itmo.graphdb.replication.ReplicatedShardCommandTranslator(
+                    storage, metrics, pathFinder, shardId, role, sharedLog, sharedSeq
+            );
+
+            if (role == ru.itmo.graphdb.replication.NodeRole.SLAVE) {
+                if (masterArg == null || !masterArg.contains(":")) {
+                    System.err.println("--master <host>:<port> is required when --role slave");
+                    return;
+                }
+                String[] hp = masterArg.split(":");
+                syncWorker = new ru.itmo.graphdb.replication.ReplicaSyncWorker(
+                        hp[0], Integer.parseInt(hp[1]), translator, 50
+                );
+                translator.setOnPromoteCallback(syncWorker::close);
+                syncWorker.start();
+            }
+
+            System.out.println("[shard-" + shardId + ":" + role + "] starting");
+            server = new DBServer(() -> translator);
+        } else {
+            String label = (shardId >= 0) ? "[shard-" + shardId + "]" : "[node]";
+            System.out.println(label + " starting");
+            final int finalShardId = shardId;
+            server = new DBServer(() -> new ShardCommandTranslator(storage, metrics, pathFinder, finalShardId));
+        }
+
         server.start(port);
 
+        final var finalSyncWorker = syncWorker;
         CountDownLatch shutdown = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (finalSyncWorker != null) finalSyncWorker.close();
             server.stop();
             shutdown.countDown();
         }, "db-server-shutdown"));
@@ -264,4 +286,6 @@ public class DBServer {
             Thread.currentThread().interrupt();
         }
     }
+
+
 }
